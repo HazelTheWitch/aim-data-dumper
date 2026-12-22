@@ -1,5 +1,6 @@
 [behavior]
 respawn-delay = [500, 1000]
+ghost-count = 0
 play-area = { width = 7.5, height = 5.0, distance = 15.0 }
 target-size = 0.25
 

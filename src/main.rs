@@ -1,6 +1,8 @@
 use std::{
+    collections::VecDeque,
     f32::consts,
     fs::{self, File},
+    iter::zip,
     ops::RangeInclusive,
     path::PathBuf,
     sync::Arc,
@@ -119,6 +121,7 @@ pub struct Config {
 #[serde(rename_all = "kebab-case")]
 pub struct Behavior {
     pub respawn_delay: RespawnDelay,
+    pub ghost_count: u32,
     pub play_area: PlayArea,
     pub target_size: f32,
 }
@@ -233,6 +236,58 @@ impl Crosshair {
             }
             BackgroundColor({self.color})
         }
+    }
+}
+
+#[derive(Resource)]
+pub struct TargetQueue {
+    locations: VecDeque<Vec3>,
+    ghosts: Vec<Entity>,
+}
+
+impl FromWorld for TargetQueue {
+    fn from_world(world: &mut World) -> Self {
+        let ghost_count = world.resource::<Config>().behavior.ghost_count;
+
+        let mut ghosts = Vec::with_capacity(ghost_count as usize);
+
+        for _ in 0..ghost_count {
+            ghosts.push(world.spawn(GhostTarget).id());
+        }
+
+        Self {
+            locations: VecDeque::with_capacity(ghost_count as usize + 1),
+            ghosts,
+        }
+    }
+}
+
+fn refill_target_queue(
+    mut queue: ResMut<TargetQueue>,
+    config: Res<Config>,
+    mut rng: Single<&mut WyRand, With<GlobalRng>>,
+    mut ghosts: Query<&mut Transform, With<GhostTarget>>,
+) {
+    let PlayArea {
+        width,
+        height,
+        distance,
+    } = config.behavior.play_area;
+
+    let count = config.behavior.ghost_count as usize + 1;
+
+    for _ in 0..(count - queue.locations.len()) {
+        queue.locations.push_back(Vec3::new(
+            rng.random_range(-width..=width),
+            rng.random_range(-height..=height),
+            -distance,
+        ));
+    }
+
+    for (location, ghost) in zip(queue.locations.iter(), queue.ghosts.iter()) {
+        let mut transform = ghosts.get_mut(*ghost).expect("could not get ghost");
+
+        transform.translation = *location;
     }
 }
 
@@ -388,6 +443,7 @@ fn begin_recording(
     mut next_state: ResMut<NextState<GameState>>,
     mut rng: Single<&mut WyRand, With<GlobalRng>>,
     config: Res<Config>,
+    mut ghosts: Query<&mut Visibility, With<GhostTarget>>,
 ) {
     commands.insert_resource(RecordingState {
         time: Stopwatch::new(),
@@ -401,10 +457,17 @@ fn begin_recording(
     commands.init_resource::<Recording>();
 
     next_state.set(GameState::Recording);
+
+    for mut visibility in &mut ghosts {
+        *visibility = Visibility::Visible;
+    }
 }
 
 #[derive(Debug, Clone, Default, Component)]
 pub struct Target;
+
+#[derive(Debug, Clone, Default, Component)]
+pub struct GhostTarget;
 
 #[derive(Default, Resource)]
 pub struct PlayerAim {
@@ -469,27 +532,21 @@ fn update_recording_state(
     mut recording_state: ResMut<RecordingState>,
     time: Res<Time>,
     targets: Query<Entity, With<Target>>,
-    mut rng: Single<&mut WyRand, With<GlobalRng>>,
     target_assets: Res<TargetAssets>,
-    config: Res<Config>,
+    mut queue: ResMut<TargetQueue>,
 ) {
-    let PlayArea {
-        width,
-        height,
-        distance,
-    } = config.behavior.play_area;
-
     recording_state.time.tick(time.delta());
     recording_state.next_target.tick(time.delta());
 
     if recording_state.next_target.just_finished() && targets.is_empty() {
         commands.spawn((
             Target,
-            Transform::from_translation(Vec3::new(
-                rng.random_range(-width..=width),
-                rng.random_range(-height..=height),
-                -distance,
-            ))
+            Transform::from_translation(
+                queue
+                    .locations
+                    .pop_front()
+                    .expect("location queue was empty"),
+            )
             .aligned_by(Vec3::Y, Vec3::NEG_Z, Vec3::NEG_Z, Vec3::Y),
             Mesh3d(target_assets.mesh.clone()),
             MeshMaterial3d(target_assets.material.clone()),
@@ -524,12 +581,17 @@ fn leave_recording(
     keys: Res<ButtonInput<KeyCode>>,
     mut next_state: ResMut<NextState<GameState>>,
     targets: Query<Entity, With<Target>>,
+    mut ghosts: Query<&mut Visibility, With<GhostTarget>>,
 ) {
     if !window.focused || keys.just_pressed(KeyCode::Escape) {
         next_state.set(GameState::Idle);
 
         for target in &targets {
             commands.entity(target).despawn();
+        }
+
+        for mut visibility in &mut ghosts {
+            *visibility = Visibility::Hidden;
         }
     }
 }
@@ -637,6 +699,7 @@ fn setup(
     arguments: Res<Arguments>,
     config: Res<Config>,
     mut window: Single<&mut Window, With<PrimaryWindow>>,
+    queue: Res<TargetQueue>,
 ) {
     window.present_mode = PresentMode::AutoNoVsync;
 
@@ -689,18 +752,38 @@ fn setup(
         })),
     ));
 
+    let target_mesh = meshes.add(CylinderMeshBuilder::new(
+        config.behavior.target_size,
+        0.1,
+        24,
+    ));
+
     commands.insert_resource(TargetAssets {
-        mesh: meshes.add(CylinderMeshBuilder::new(
-            config.behavior.target_size,
-            0.1,
-            24,
-        )),
+        mesh: target_mesh.clone(),
         material: materials.add(StandardMaterial {
             base_color: config.appearance.target_color,
             unlit: true,
             ..default()
         }),
     });
+
+    for (index, ghost) in queue.ghosts.iter().rev().enumerate() {
+        let alpha = (index + 1) as f32 / (config.behavior.ghost_count + 1) as f32;
+
+        let material = materials.add(StandardMaterial {
+            base_color: config.appearance.target_color.with_alpha(alpha),
+            unlit: true,
+            alpha_mode: AlphaMode::Blend,
+            ..default()
+        });
+
+        commands.entity(*ghost).insert((
+            Transform::default().aligned_by(Vec3::Y, Vec3::NEG_Z, Vec3::NEG_Z, Vec3::Y),
+            Visibility::Hidden,
+            Mesh3d(target_mesh.clone()),
+            MeshMaterial3d(material),
+        ));
+    }
 }
 
 fn main() -> AppExit {
@@ -716,6 +799,7 @@ fn main() -> AppExit {
         .insert_resource(ClearColor(config.appearance.inactive_area_color))
         .insert_resource(config)
         .insert_resource(arguments)
+        .init_resource::<TargetQueue>()
         .add_systems(Startup, setup)
         .add_systems(
             Update,
@@ -761,5 +845,6 @@ fn main() -> AppExit {
                 .chain()
                 .run_if(in_state(GameState::Recording)),
         )
+        .add_systems(PreUpdate, refill_target_queue)
         .run()
 }
