@@ -544,9 +544,17 @@ fn setup(
         },
     ));
 
-    commands
-        .spawn(Transform::default())
-        .with_child((Player, Camera3d::default()));
+    let window_size = window.size();
+    let vertical_fov = arguments.field_of_view.to_radians() * window_size.y / window_size.x;
+
+    commands.spawn(Transform::default()).with_child((
+        Player,
+        Camera3d::default(),
+        Projection::Perspective(PerspectiveProjection {
+            fov: vertical_fov,
+            ..default()
+        }),
+    ));
 
     commands.spawn((
         Mesh3d(meshes.add(RectangleMeshBuilder::new(2.0 * WIDTH, 2.0 * HEIGHT))),
