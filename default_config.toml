@@ -1,0 +1,11 @@
+[behavior]
+respawn-delay = [500, 1000]
+play-area = { width = 7.5, height = 5.0, distance = 15.0 }
+target-size = 0.25
+
+[appearance]
+crosshair-size = 4.0
+crosshair-color = "#FFFFFF"
+target-color = "#000000"
+play-area-color = "#A1A1A1"
+inactive-area-color = "#272727"

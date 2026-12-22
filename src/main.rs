@@ -1,4 +1,11 @@
-use std::{f32::consts, fs::File, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    f32::consts,
+    fs::{self, File},
+    ops::RangeInclusive,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use arrow::{
     array::{BooleanBuilder, Float32Builder, StructArray, UInt32Builder},
@@ -20,8 +27,9 @@ use chrono::Utc;
 use clap::Parser;
 use parquet::{arrow::ArrowWriter, basic::Encoding, file::properties::WriterProperties};
 use rand::RngExt;
-use rand_core::Rng;
 use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_CONFIG: &str = include_str!("../default_config.toml");
 
 #[derive(Debug, Resource, Parser)]
 pub struct Arguments {
@@ -29,16 +37,8 @@ pub struct Arguments {
     pub field_of_view: f32,
     #[clap(short, long, env = "AIM_TRACKER_SENSITIVITY", default_value = "3")]
     pub sensitivity: f32,
-    #[clap(long, default_value = "4")]
-    pub crosshair_size: f32,
-    #[clap(long, default_value = "ffffff", value_parser = parse_hex_color)]
-    pub crosshair_color: Color,
-    #[clap(long, default_value = "000000", value_parser = parse_hex_color)]
-    pub target_color: Color,
-    #[clap(long, default_value = "aaaaaa", value_parser = parse_hex_color)]
-    pub active_field: Color,
-    #[clap(long, default_value = "333333", value_parser = parse_hex_color)]
-    pub inactive_field: Color,
+    #[clap(short, long, env = "AIM_TRACKER_CONFIG", default_value = "config.toml")]
+    pub config: PathBuf,
 }
 
 impl Arguments {
@@ -54,6 +54,114 @@ impl Arguments {
         self.sensitivity / 1000.0
     }
 
+    pub fn config(&self) -> Config {
+        if !self.config.exists() {
+            if let Err(err) = fs::write(&self.config, DEFAULT_CONFIG) {
+                panic!(
+                    "Error while attempting to write default config at {:?}: {err:#?}",
+                    self.config
+                );
+            }
+        }
+
+        toml::from_str(
+            &fs::read_to_string(&self.config).unwrap_or_else(|err| {
+                panic!("Could not read config at {:?}: {err:#?}", self.config)
+            }),
+        )
+        .unwrap_or_else(|err| panic!("Could not parse config at {:?}: {err:#?}", self.config))
+    }
+}
+
+mod color {
+    use bevy::color::{Color, ColorToPacked};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S>(color: &Color, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let [r, g, b] = color.to_srgba().to_u8_array_no_alpha();
+        let hex = format!("#{r:02X}{g:02X}{b:02X}");
+
+        serializer.serialize_str(&hex)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Color, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let hex = String::deserialize(deserializer)?;
+
+        let Some(digits) = hex.strip_prefix('#') else {
+            return Err(D::Error::custom("color must start with '#'"));
+        };
+
+        if let Ok(color) = u32::from_str_radix(&digits, 16)
+            && digits.len() == 6
+        {
+            return Ok(Color::srgb_u32(color));
+        }
+
+        Err(D::Error::custom("colors must be 6 hexadeciaml digits"))
+    }
+}
+
+#[derive(Debug, Resource, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Config {
+    pub behavior: Behavior,
+    #[serde(default)]
+    pub appearance: Appearance,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Behavior {
+    pub respawn_delay: RespawnDelay,
+    pub play_area: PlayArea,
+    pub target_size: f32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct PlayArea {
+    pub width: f32,
+    pub height: f32,
+    pub distance: f32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RespawnDelay {
+    Constant(u64),
+    Range(u64, u64),
+}
+
+impl RespawnDelay {
+    pub fn range(&self) -> RangeInclusive<u64> {
+        match self {
+            RespawnDelay::Constant(delay) => *delay..=*delay,
+            RespawnDelay::Range(minimum, maximum) => *minimum..=*maximum,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Appearance {
+    pub crosshair_size: f32,
+    #[serde(with = "color")]
+    pub crosshair_color: Color,
+    #[serde(with = "color")]
+    pub target_color: Color,
+    #[serde(with = "color")]
+    pub play_area_color: Color,
+    #[serde(with = "color")]
+    pub inactive_area_color: Color,
+}
+
+impl Appearance {
     pub fn crosshair(&self) -> Crosshair {
         Crosshair {
             color: self.crosshair_color,
@@ -62,12 +170,16 @@ impl Arguments {
     }
 }
 
-fn parse_hex_color(hex: &str) -> Result<Color, String> {
-    let digits = hex.to_lowercase();
-
-    Ok(Color::srgb_u32(
-        u32::from_str_radix(&digits, 16).map_err(|err| err.to_string())?,
-    ))
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            crosshair_size: 4.0,
+            crosshair_color: Color::WHITE,
+            target_color: Color::BLACK,
+            play_area_color: Color::srgb_u32(0xaaaaaa),
+            inactive_area_color: Color::srgb_u32(0x333333),
+        }
+    }
 }
 
 #[derive(Component)]
@@ -182,6 +294,7 @@ fn handle_look(
     mut transforms: Query<&mut Transform>,
     motion: Res<AccumulatedMouseMotion>,
     arguments: Res<Arguments>,
+    config: Res<Config>,
 ) {
     let delta = -motion.delta * arguments.sensitivity_scale_factor();
 
@@ -192,8 +305,14 @@ fn handle_look(
     let pitch = transform.rotation.to_euler(EulerRot::XYZ).0;
     let yaw = parent_transform.rotation.to_euler(EulerRot::XYZ).1;
 
-    let maximum_yaw = f32::atan2(WIDTH, DISTANCE);
-    let maximum_pitch = f32::atan2(HEIGHT, (1.0 + yaw.sin().powi(2)).sqrt() * DISTANCE);
+    let maximum_yaw = f32::atan2(
+        config.behavior.play_area.width,
+        config.behavior.play_area.distance,
+    );
+    let maximum_pitch = f32::atan2(
+        config.behavior.play_area.height,
+        (1.0 + yaw.sin().powi(2)).sqrt() * config.behavior.play_area.distance,
+    );
 
     transform.rotation =
         Quat::from_rotation_x((pitch + delta.y).clamp(-maximum_pitch, maximum_pitch));
@@ -264,26 +383,18 @@ pub struct RecordingState {
     pub count: u32,
 }
 
-fn target_delay(rng: &mut impl Rng) -> Duration {
-    Duration::from_millis(rng.random_range(MINIMUM_TARGET_DELAY..=MAXIMUM_TARGET_DELAY))
-}
-
-fn target_location(rng: &mut impl Rng) -> Vec3 {
-    Vec3::new(
-        rng.random_range(-WIDTH..=WIDTH),
-        rng.random_range(-HEIGHT..=HEIGHT),
-        -DISTANCE,
-    )
-}
-
 fn begin_recording(
     mut commands: Commands,
     mut next_state: ResMut<NextState<GameState>>,
     mut rng: Single<&mut WyRand, With<GlobalRng>>,
+    config: Res<Config>,
 ) {
     commands.insert_resource(RecordingState {
         time: Stopwatch::new(),
-        next_target: Timer::new(target_delay(&mut *rng), TimerMode::Once),
+        next_target: Timer::new(
+            Duration::from_millis(rng.random_range(config.behavior.respawn_delay.range())),
+            TimerMode::Once,
+        ),
         count: 0,
     });
 
@@ -291,8 +402,6 @@ fn begin_recording(
 
     next_state.set(GameState::Recording);
 }
-
-pub const TARGET_SIZE: f32 = 0.25;
 
 #[derive(Debug, Clone, Default, Component)]
 pub struct Target;
@@ -308,11 +417,12 @@ fn update_player_aim(
     target: Option<Single<&GlobalTransform, With<Target>>>,
     mouse: Res<ButtonInput<MouseButton>>,
     mut player_aim: ResMut<PlayerAim>,
+    config: Res<Config>,
 ) {
     player_aim.look_location = {
         let direction = player.forward();
 
-        direction.truncate() * -DISTANCE / direction.z
+        direction.truncate() * -config.behavior.play_area.distance / direction.z
     };
 
     player_aim.hit = target.is_some_and(|target| {
@@ -320,7 +430,7 @@ fn update_player_aim(
             && player_aim
                 .look_location
                 .distance_squared(target.translation().truncate())
-                < TARGET_SIZE * TARGET_SIZE
+                < config.behavior.target_size.powi(2)
     });
 }
 
@@ -342,11 +452,14 @@ fn restart_target_timer(
     mut recording_state: ResMut<RecordingState>,
     player_aim: Res<PlayerAim>,
     mut rng: Single<&mut WyRand, With<GlobalRng>>,
+    config: Res<Config>,
 ) {
     if player_aim.hit {
         recording_state
             .next_target
-            .set_duration(target_delay(&mut *rng));
+            .set_duration(Duration::from_millis(
+                rng.random_range(config.behavior.respawn_delay.range()),
+            ));
         recording_state.next_target.reset();
     }
 }
@@ -358,19 +471,26 @@ fn update_recording_state(
     targets: Query<Entity, With<Target>>,
     mut rng: Single<&mut WyRand, With<GlobalRng>>,
     target_assets: Res<TargetAssets>,
+    config: Res<Config>,
 ) {
+    let PlayArea {
+        width,
+        height,
+        distance,
+    } = config.behavior.play_area;
+
     recording_state.time.tick(time.delta());
     recording_state.next_target.tick(time.delta());
 
     if recording_state.next_target.just_finished() && targets.is_empty() {
         commands.spawn((
             Target,
-            Transform::from_translation(target_location(&mut *rng)).aligned_by(
-                Vec3::Y,
-                Vec3::NEG_Z,
-                Vec3::NEG_Z,
-                Vec3::Y,
-            ),
+            Transform::from_translation(Vec3::new(
+                rng.random_range(-width..=width),
+                rng.random_range(-height..=height),
+                -distance,
+            ))
+            .aligned_by(Vec3::Y, Vec3::NEG_Z, Vec3::NEG_Z, Vec3::Y),
             Mesh3d(target_assets.mesh.clone()),
             MeshMaterial3d(target_assets.material.clone()),
         ));
@@ -399,12 +519,18 @@ fn record_frame(
 }
 
 fn leave_recording(
+    mut commands: Commands,
     window: Single<&Window, With<PrimaryWindow>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut next_state: ResMut<NextState<GameState>>,
+    targets: Query<Entity, With<Target>>,
 ) {
     if !window.focused || keys.just_pressed(KeyCode::Escape) {
         next_state.set(GameState::Idle);
+
+        for target in &targets {
+            commands.entity(target).despawn();
+        }
     }
 }
 
@@ -496,13 +622,6 @@ fn write_recording(
     Ok(())
 }
 
-pub const DISTANCE: f32 = 15.0;
-pub const WIDTH: f32 = 7.5;
-pub const HEIGHT: f32 = 5.0;
-
-pub const MINIMUM_TARGET_DELAY: u64 = 1500;
-pub const MAXIMUM_TARGET_DELAY: u64 = 3000;
-
 const HELP_ROWS: &[&str] = &[
     "Scroll to adjust sensitivity (ctrl and/or shift adjust adjustment size)",
     "C - Begin/End Calibration",
@@ -516,11 +635,12 @@ fn setup(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     arguments: Res<Arguments>,
+    config: Res<Config>,
     mut window: Single<&mut Window, With<PrimaryWindow>>,
 ) {
     window.present_mode = PresentMode::AutoNoVsync;
 
-    commands.spawn_scene(arguments.crosshair().scene());
+    commands.spawn_scene(config.appearance.crosshair().scene());
 
     commands.spawn((
         Text::new("Idle"),
@@ -557,19 +677,26 @@ fn setup(
     ));
 
     commands.spawn((
-        Mesh3d(meshes.add(RectangleMeshBuilder::new(2.0 * WIDTH, 2.0 * HEIGHT))),
-        Transform::from_xyz(0.0, 0.0, -DISTANCE),
+        Mesh3d(meshes.add(RectangleMeshBuilder::new(
+            2.0 * config.behavior.play_area.width,
+            2.0 * config.behavior.play_area.height,
+        ))),
+        Transform::from_xyz(0.0, 0.0, -config.behavior.play_area.distance),
         MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: arguments.active_field,
+            base_color: config.appearance.play_area_color,
             unlit: true,
             ..default()
         })),
     ));
 
     commands.insert_resource(TargetAssets {
-        mesh: meshes.add(CylinderMeshBuilder::new(TARGET_SIZE, 0.1, 24)),
+        mesh: meshes.add(CylinderMeshBuilder::new(
+            config.behavior.target_size,
+            0.1,
+            24,
+        )),
         material: materials.add(StandardMaterial {
-            base_color: arguments.target_color,
+            base_color: config.appearance.target_color,
             unlit: true,
             ..default()
         }),
@@ -578,6 +705,7 @@ fn setup(
 
 fn main() -> AppExit {
     let arguments = Arguments::parse();
+    let config = arguments.config();
 
     App::new()
         .add_plugins(DefaultPlugins)
@@ -585,7 +713,8 @@ fn main() -> AppExit {
         .add_plugins(FrameTimeDiagnosticsPlugin::default())
         .init_state::<GameState>()
         .init_resource::<PlayerAim>()
-        .insert_resource(ClearColor(arguments.inactive_field))
+        .insert_resource(ClearColor(config.appearance.inactive_area_color))
+        .insert_resource(config)
         .insert_resource(arguments)
         .add_systems(Startup, setup)
         .add_systems(
