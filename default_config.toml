@@ -4,6 +4,12 @@ ghost-count = 0
 play-area = { width = 7.5, height = 5.0, distance = 15.0 }
 target-size = 0.25
 
+[behavior.placement]
+relative = false
+wrapping = false
+x.distribution = "full"
+y.distribution = "full"
+
 [appearance]
 crosshair-size = 4.0
 crosshair-color = "#FFFFFF"

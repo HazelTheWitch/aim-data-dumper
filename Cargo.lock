@@ -136,6 +136,7 @@ dependencies = [
  "parquet",
  "rand",
  "rand_core",
+ "rand_distr",
  "serde",
  "toml",
 ]

@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    f32::consts,
+    f32::consts::{self, TAU},
     fs::{self, File},
     iter::zip,
     ops::RangeInclusive,
@@ -28,7 +28,8 @@ use bevy_rand::{global::GlobalRng, plugin::EntropyPlugin, prelude::WyRand};
 use chrono::Utc;
 use clap::Parser;
 use parquet::{arrow::ArrowWriter, basic::Encoding, file::properties::WriterProperties};
-use rand::RngExt;
+use rand::{Rng, RngExt};
+use rand_distr::{Distribution, Normal};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_CONFIG: &str = include_str!("../default_config.toml");
@@ -66,12 +67,14 @@ impl Arguments {
             }
         }
 
-        toml::from_str(
-            &fs::read_to_string(&self.config).unwrap_or_else(|err| {
-                panic!("Could not read config at {:?}: {err:#?}", self.config)
-            }),
-        )
-        .unwrap_or_else(|err| panic!("Could not parse config at {:?}: {err:#?}", self.config))
+        let text = fs::read_to_string(&self.config)
+            .unwrap_or_else(|err| panic!("Could not read config at {:?}: {err:#?}", self.config));
+
+        toml::from_str(&text).unwrap_or_else(|mut err| {
+            err.set_input(Some(&text));
+
+            panic!("Could not parse config at {:?}: {err}", self.config)
+        })
     }
 }
 
@@ -124,6 +127,137 @@ pub struct Behavior {
     pub ghost_count: u32,
     pub play_area: PlayArea,
     pub target_size: f32,
+    pub placement: Placement,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Placement {
+    #[serde(flatten)]
+    pub distribution: Distribution2d,
+    pub relative: bool,
+    pub wrapping: bool,
+}
+
+impl Default for Placement {
+    fn default() -> Self {
+        Self {
+            distribution: Distribution2d::Cartesian {
+                x: Distribution1d::Uniform {
+                    minimum: None,
+                    maximum: None,
+                },
+                y: Distribution1d::Uniform {
+                    minimum: None,
+                    maximum: None,
+                },
+            },
+            relative: false,
+            wrapping: false,
+        }
+    }
+}
+
+impl Behavior {
+    pub fn sample_next_target(&self, last: Vec2, rng: &mut impl Rng) -> Vec2 {
+        let value = match &self.placement.distribution {
+            Distribution2d::Cartesian { x, y } => {
+                let mut maximum = Vec2::new(self.play_area.width, self.play_area.height);
+                let mut minimum = -maximum;
+
+                if self.placement.relative && !self.placement.wrapping {
+                    maximum -= last;
+                    minimum -= last;
+                }
+
+                let x = x.sample(minimum.x, maximum.x, rng);
+                let y = y.sample(minimum.y, maximum.y, rng);
+
+                Vec2::new(x, y)
+            }
+            Distribution2d::Polar { radius, angle } => {
+                let radius = radius.sample(
+                    0.0,
+                    Vec2::new(self.play_area.width, self.play_area.height).length(),
+                    rng,
+                );
+                let angle = angle.sample(0.0, TAU, rng);
+
+                Vec2::from_angle(angle) * radius
+            }
+        };
+
+        let maximum = Vec2::new(self.play_area.width, self.play_area.height);
+        let minimum = -maximum;
+
+        let next = if self.placement.relative {
+            value + last
+        } else {
+            value
+        };
+
+        if self.placement.wrapping {
+            (next - minimum).rem_euclid(maximum - minimum) + minimum
+        } else {
+            next.clamp(minimum, maximum)
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", untagged)]
+pub enum Distribution2d {
+    Cartesian {
+        x: Distribution1d,
+        y: Distribution1d,
+    },
+    Polar {
+        #[serde(alias = "r")]
+        radius: Distribution1d,
+        #[serde(alias = "theta")]
+        angle: Distribution1d,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "distribution")]
+pub enum Distribution1d {
+    Full,
+    Constant {
+        value: f32,
+    },
+    Uniform {
+        #[serde(alias = "min", default)]
+        minimum: Option<f32>,
+        #[serde(alias = "max", default)]
+        maximum: Option<f32>,
+    },
+    Gaussian {
+        #[serde(alias = "mu")]
+        mean: f32,
+        #[serde(alias = "sigma")]
+        standard_deviation: f32,
+    },
+}
+
+impl Distribution1d {
+    pub fn sample(&self, min: f32, max: f32, rng: &mut impl Rng) -> f32 {
+        match self {
+            Distribution1d::Full => rng.random_range(min..=max),
+            Distribution1d::Constant { value } => value.clamp(min, max),
+            Distribution1d::Uniform { minimum, maximum } => rng
+                .random_range(minimum.unwrap_or(min)..=maximum.unwrap_or(max))
+                .clamp(min, max),
+            Distribution1d::Gaussian {
+                mean,
+                standard_deviation,
+            } => {
+                let normal = Normal::new(*mean, *standard_deviation).unwrap();
+
+                normal.sample(rng).clamp(min, max)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -268,20 +402,21 @@ fn refill_target_queue(
     mut rng: Single<&mut WyRand, With<GlobalRng>>,
     mut ghosts: Query<&mut Transform, With<GhostTarget>>,
 ) {
-    let PlayArea {
-        width,
-        height,
-        distance,
-    } = config.behavior.play_area;
+    let PlayArea { distance, .. } = config.behavior.play_area;
 
     let count = config.behavior.ghost_count as usize + 1;
 
+    let mut last = queue
+        .locations
+        .back()
+        .map(|location| location.truncate())
+        .unwrap_or_default();
+
     for _ in 0..(count - queue.locations.len()) {
-        queue.locations.push_back(Vec3::new(
-            rng.random_range(-width..=width),
-            rng.random_range(-height..=height),
-            -distance,
-        ));
+        let next = config.behavior.sample_next_target(last, &mut rng);
+        last = next;
+
+        queue.locations.push_back(next.extend(-distance));
     }
 
     for (location, ghost) in zip(queue.locations.iter(), queue.ghosts.iter()) {
